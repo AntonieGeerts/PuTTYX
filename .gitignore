@@ -144,3 +144,7 @@ Makefile
 /windows/*.msi
 /windows/*.wixobj
 /windows/*.wixpdb
+
+# PuTTYX build output
+/build-win64/
+/dist/

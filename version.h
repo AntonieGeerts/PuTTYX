@@ -8,6 +8,6 @@
  * default stuff used for local development runs of 'make'.
  */
 
-#define TEXTVER "Unidentified build"
-#define SSHVER "-Unidentified-Local-Build"
-#define BINARY_VERSION 0,0,0,0
+#define TEXTVER "PuTTYX 0.85.1 (PuTTY 0.85 + tab groups)"
+#define SSHVER "-Release-0.85-PuTTYX"
+#define BINARY_VERSION 0,85,1,0
