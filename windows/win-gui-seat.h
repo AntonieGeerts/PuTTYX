@@ -4,6 +4,8 @@
  * resources like the window handle.
  */
 
+#include "tabs.h"
+
 typedef struct WinGuiSeat WinGuiSeat;
 
 struct PopupMenu {
@@ -146,6 +148,16 @@ struct WinGuiSeat {
     WPARAM last_wm_mousemove_wParam, last_wm_ncmousemove_wParam;
     LPARAM last_wm_mousemove_lParam, last_wm_ncmousemove_lParam;
     wchar_t pending_surrogate;
+
+    /*
+     * PuTTYX tab groups (see tabs.h). dock_frame is the tab frame
+     * this terminal window is currently a child of, or NULL when it
+     * is an ordinary top-level window.
+     */
+    HWND dock_frame;
+    PxtDrag drag;               /* drag-to-merge state while moving */
+    bool activity_sent;         /* PXT_ACTIVITY posted since last shown */
+    bool title_notify_pending;  /* PXT_TITLE_CHANGED scheduled (debounce) */
 };
 
 extern const LogPolicyVtable win_gui_logpolicy_vt; /* in dialog.c */

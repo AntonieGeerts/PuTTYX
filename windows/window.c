@@ -52,6 +52,12 @@
 #define IDM_PASTE     0x01A0
 #define IDM_SPECIALSEP 0x0200
 
+/* PuTTYX tab-group commands (outside the SPECIAL and SAVED ranges) */
+#define IDM_CLOSEOTHERS    0x0900  /* close all other PuTTY windows */
+#define IDM_DETACHTAB      0x0910  /* docked only */
+#define IDM_CLOSETAB       0x0920  /* docked only */
+#define IDM_CLOSEOTHERTABS 0x0930  /* docked only */
+
 #define IDM_SPECIAL_MIN 0x0400
 #define IDM_SPECIAL_MAX 0x0800
 
@@ -124,6 +130,19 @@ static bool get_fullscreen_rect(WinGuiSeat *wgs, RECT *ss);
 static bool get_workingarea_rect(WinGuiSeat *wgs, RECT *ss);
 
 static void conf_cache_data(WinGuiSeat *wgs);
+
+/* PuTTYX tab-group support (implemented near the end of this file) */
+static void build_session_menu(WinGuiSeat *wgs, HMENU m);
+static bool wgs_is_foreground(WinGuiSeat *wgs);
+static bool dock_into_frame(WinGuiSeat *wgs, HWND frame);
+static void undock_from_frame(WinGuiSeat *wgs, int x, int y,
+                              unsigned flags);
+static void dock_finish_drag(WinGuiSeat *wgs);
+static void dock_notify_gone(WinGuiSeat *wgs);
+static void dock_refresh_dpi(WinGuiSeat *wgs);
+static void show_session_menu_at(WinGuiSeat *wgs, int x, int y);
+static LRESULT pxt_handle_message(WinGuiSeat *wgs, HWND hwnd,
+                                  WPARAM wParam, LPARAM lParam);
 
 static struct sesslist sesslist;       /* for saved-session menu */
 
@@ -470,6 +489,22 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     init_winver();
 
     /*
+     * PuTTYX: the same executable also hosts tab-group frames, in a
+     * process of their own ("putty -tabhost ..."), started when the
+     * user drags one PuTTY window onto another.
+     */
+    if (tabhost_is_cmdline(cmdline))
+        return tabhost_main(inst, cmdline);
+
+    /*
+     * If a tab frame asked for this session to be opened inside it
+     * (its "+" button, or New/Duplicate Session from a docked tab),
+     * it told us via the environment. Read and clear that now, so
+     * nothing we start later inherits it.
+     */
+    HWND dock_into = pxt_take_dock_env();
+
+    /*
      * If we're running a version of Windows that doesn't support
      * WM_MOUSEWHEEL, find out what message number we should be
      * using instead.
@@ -735,49 +770,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
      * Set up the session-control options on the system menu.
      */
     {
-        HMENU m;
         int j;
-        char *str;
 
         wgs->popup_menus[SYSMENU].menu = GetSystemMenu(wgs->term_hwnd, false);
         wgs->popup_menus[CTXMENU].menu = CreatePopupMenu();
-
-        for (j = 0; j < lenof(wgs->popup_menus); j++) {
-            m = wgs->popup_menus[j].menu;
-            AppendMenu(m, MF_ENABLED, IDM_COPY, "&Copy");
-            AppendMenu(m, MF_ENABLED, IDM_PASTE, "&Paste");
-        }
 
         wgs->savedsess_menu = CreateMenu();
         get_sesslist(&sesslist, true);
         update_savedsess_menu(wgs);
 
-        for (j = 0; j < lenof(wgs->popup_menus); j++) {
-            m = wgs->popup_menus[j].menu;
-
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_NEWSESS, "Ne&w Session...");
-            AppendMenu(m, MF_ENABLED, IDM_DUPSESS, "&Duplicate Session");
-            AppendMenu(m, MF_POPUP | MF_ENABLED, (UINT_PTR)wgs->savedsess_menu,
-                       "Sa&ved Sessions");
-            AppendMenu(m, MF_ENABLED, IDM_RECONF, "Chan&ge Settings...");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_COPYALL, "C&opy All to Clipboard");
-            AppendMenu(m, MF_ENABLED, IDM_CLRSB, "C&lear Scrollback");
-            AppendMenu(m, MF_ENABLED, IDM_RESET, "Rese&t Terminal");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, (conf_get_int(wgs->conf, CONF_resize_action)
-                           == RESIZE_DISABLED) ? MF_GRAYED : MF_ENABLED,
-                       IDM_FULLSCREEN, "&Full Screen");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            if (has_help())
-                AppendMenu(m, MF_ENABLED, IDM_HELP, "&Help");
-            str = dupprintf("&About %s", appname);
-            AppendMenu(m, MF_ENABLED, IDM_ABOUT, str);
-            sfree(str);
-        }
+        for (j = 0; j < lenof(wgs->popup_menus); j++)
+            build_session_menu(wgs, wgs->popup_menus[j].menu);
     }
 
     if (restricted_acl()) {
@@ -793,12 +796,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     set_input_locale(wgs, GetKeyboardLayout(0));
 
     /*
-     * Finally show the window!
+     * Finally show the window! (Or, if a tab frame is waiting for us,
+     * go straight into it; the frame shows and focuses us.)
      */
-    ShowWindow(wgs->term_hwnd, show);
-    SetForegroundWindow(wgs->term_hwnd);
+    if (!(dock_into && IsWindow(dock_into) &&
+          dock_into_frame(wgs, dock_into))) {
+        ShowWindow(wgs->term_hwnd, show);
+        SetForegroundWindow(wgs->term_hwnd);
+    }
 
-    term_set_focus(wgs->term, GetForegroundWindow() == wgs->term_hwnd);
+    term_set_focus(wgs->term, wgs_is_foreground(wgs));
     UpdateWindow(wgs->term_hwnd);
 
     gui_terminal_ready(wgs->term_hwnd, &wgs->seat, wgs->backend);
@@ -830,7 +837,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         } else {
             timeout = INFINITE;
             /* The messages seem unreliable; especially if we're being tricky */
-            term_set_focus(wgs->term, GetForegroundWindow() == wgs->term_hwnd);
+            term_set_focus(wgs->term, wgs_is_foreground(wgs));
         }
 
         HandleWaitList *hwl = get_handle_wait_list();
@@ -883,6 +890,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
 static void wgs_cleanup(WinGuiSeat *wgs)
 {
+    dock_notify_gone(wgs);
     deinit_fonts(wgs);
     sfree(wgs->logpal);
     if (wgs->pal)
@@ -1704,9 +1712,12 @@ static void wintw_request_resize(TermWin *tw, int w, int h)
 
     /* Suppress server-originated resizing attempts if local resizing
      * is disabled entirely, or if it's supposed to change
-     * rows/columns but the window is maximised. */
+     * rows/columns but the window is maximised. A window docked in a
+     * tab frame is sized by the frame, so it counts as maximised
+     * (and RESIZE_EITHER behaves like RESIZE_TERM there). */
     if (resize_action == RESIZE_DISABLED
-        || (resize_action == RESIZE_TERM && IsZoomed(wgs->term_hwnd))) {
+        || (resize_action == RESIZE_TERM && IsZoomed(wgs->term_hwnd))
+        || (resize_action != RESIZE_FONT && wgs->dock_frame)) {
         deny_resize = true;
     }
 
@@ -1740,7 +1751,8 @@ static void wintw_request_resize(TermWin *tw, int w, int h)
         }
     }
 
-    if (resize_action != RESIZE_FONT && !IsZoomed(wgs->term_hwnd)) {
+    if (resize_action != RESIZE_FONT && !IsZoomed(wgs->term_hwnd) &&
+        !wgs->dock_frame) {
         width = wgs->extra_width + wgs->font_width * w;
         height = wgs->extra_height + wgs->font_height * h;
 
@@ -1820,10 +1832,17 @@ static void reset_window(WinGuiSeat *wgs, int reinit)
         recompute_window_offset(wgs);
     }
 
-    if (IsZoomed(wgs->term_hwnd)) {
+    if (IsZoomed(wgs->term_hwnd) || wgs->dock_frame) {
         /* We're fullscreen, this means we must not change the size of
          * the window so it's the font size or the terminal itself.
+         *
+         * (PuTTYX: the same applies while docked in a tab frame,
+         * which owns our size. There, RESIZE_EITHER means "keep the
+         * font, change rows/columns", matching what an ordinary
+         * window does when the user drags its border.)
          */
+        if (wgs->dock_frame && resize_action == RESIZE_EITHER)
+            resize_action = RESIZE_TERM;
 
         wgs->extra_width = wr.right - wr.left - cr.right + cr.left;
         wgs->extra_height = wr.bottom - wr.top - cr.bottom + cr.top;
@@ -2228,6 +2247,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       }
       case WM_DESTROY:
         show_mouseptr(wgs, true);
+        dock_notify_gone(wgs);
         PostQuitMessage(0);
         return 0;
       case WM_INITMENUPOPUP:
@@ -2335,10 +2355,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             si.dwFlags = 0;
             si.cbReserved2 = 0;
             si.lpReserved2 = NULL;
-            CreateProcess(b, cl, NULL, NULL, inherit_handles,
-                          NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
+            /* PuTTYX: a session started from a docked tab opens as
+             * another tab in the same frame. */
+            if (wgs->dock_frame)
+                pxt_set_dock_env(wgs->dock_frame);
+            if (CreateProcess(b, cl, NULL, NULL, inherit_handles,
+                              NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            if (wgs->dock_frame)
+                pxt_clear_dock_env();
 
             if (filemap)
                 CloseHandle(filemap);
@@ -2445,7 +2472,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                     GetWindowLongPtr(hwnd, GWL_EXSTYLE);
 
                 nexflag = exflag;
-                if (conf_get_bool(wgs->conf, CONF_alwaysontop) !=
+                /* (Always-on-top and the resizable frame belong to
+                 * the tab frame while we're docked; they're
+                 * re-applied from Conf when we undock.) */
+                if (!wgs->dock_frame &&
+                    conf_get_bool(wgs->conf, CONF_alwaysontop) !=
                     conf_get_bool(prev_conf, CONF_alwaysontop)) {
                     if (conf_get_bool(wgs->conf, CONF_alwaysontop)) {
                         nexflag |= WS_EX_TOPMOST;
@@ -2470,13 +2501,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                 else
                     nflg &= ~WS_VSCROLL;
 
-                if (resize_action == RESIZE_DISABLED ||
+                if (wgs->dock_frame) {
+                    /* no frame furniture while docked */
+                } else if (resize_action == RESIZE_DISABLED ||
                     is_full_screen(wgs))
                     nflg &= ~WS_THICKFRAME;
                 else
                     nflg |= WS_THICKFRAME;
 
-                if (resize_action == RESIZE_DISABLED)
+                if (wgs->dock_frame) {
+                    /* ditto */
+                } else if (resize_action == RESIZE_DISABLED)
                     nflg &= ~WS_MAXIMIZEBOX;
                 else
                     nflg |= WS_MAXIMIZEBOX;
@@ -2555,6 +2590,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
           case IDM_HELP:
             launch_help(hwnd, NULL);
             break;
+          case IDM_CLOSEOTHERS:
+            show_mouseptr(wgs, true);
+            pxt_close_other_terminals(
+                hwnd, hwnd, conf_get_bool(wgs->conf, CONF_warn_on_close));
+            break;
+          case IDM_DETACHTAB:
+            if (wgs->dock_frame) {
+                RECT fr;
+                int off = MulDiv(32, pxt_window_dpi(hwnd), 96);
+                GetWindowRect(wgs->dock_frame, &fr);
+                undock_from_frame(wgs, fr.left + off, fr.top + off,
+                                  PXT_UNDOCK_ACTIVATE);
+            }
+            break;
+          case IDM_CLOSETAB:
+            PostMessage(hwnd, WM_CLOSE, 0, 0);
+            break;
+          case IDM_CLOSEOTHERTABS:
+            if (wgs->dock_frame)
+                pxt_post(wgs->dock_frame, PXT_CLOSE_OTHER_TABS,
+                         conf_get_bool(wgs->conf, CONF_warn_on_close) ?
+                         PXT_FLAG_CONFIRM : 0, (LPARAM)hwnd);
+            break;
           case SC_MOUSEMENU:
             /*
              * We get this if the System menu has been activated
@@ -2572,6 +2630,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
              * `ready to appear' state.
              */
             show_mouseptr(wgs, true);    /* make sure pointer is visible */
+            if (wgs->dock_frame) {
+                /*
+                 * A docked terminal has no system menu of its own
+                 * (and the default handling would hand this to the
+                 * tab frame and leave the ' ' below to be typed into
+                 * the session). Show PuTTY's menu at our top-left.
+                 */
+                POINT pt = { 0, 0 };
+                ClientToScreen(hwnd, &pt);
+                show_session_menu_at(wgs, pt.x, pt.y);
+                return 0;
+            }
             if (lParam == 0)
                 PostMessage(hwnd, WM_CHAR, ' ', 0);
             break;
@@ -2905,6 +2975,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         EnableSizeTip(true);
         wgs->resizing = true;
         wgs->need_backend_resize = false;
+        /* PuTTYX: if this turns out to be a move, watch for the user
+         * dropping us onto another PuTTY window's title bar. */
+        if (!wgs->dock_frame && !wgs->reconfiguring)
+            pxtdrag_begin(&wgs->drag, hwnd, true);
+        break;
+      case WM_MOVING:
+        if (wgs->drag.active)
+            pxtdrag_update(&wgs->drag);
         break;
       case WM_EXITSIZEMOVE:
         EnableSizeTip(false);
@@ -2916,6 +2994,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             InvalidateRect(hwnd, NULL, true);
         }
         recompute_window_offset(wgs);
+        dock_finish_drag(wgs);
         break;
       case WM_SIZING:
         /*
@@ -3039,7 +3118,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                              wgs->window_name : wgs->icon_name);
         if (wParam == SIZE_RESTORED || wParam == SIZE_MAXIMIZED)
             sw_SetWindowText(hwnd, wgs->window_name);
-        if (wParam == SIZE_RESTORED) {
+        if (wParam == SIZE_RESTORED && !wgs->dock_frame) {
+            /* (Not while docked: that would put a caption and
+             * sizing border back on a child window.) */
             wgs->processed_resize = false;
             clear_full_screen(wgs);
             if (wgs->processed_resize) {
@@ -3123,6 +3204,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         wgs->dpi_info.new_wnd_rect = *(RECT*)(lParam);
         reset_window(wgs, 3);
         return 0;
+      case WM_DPICHANGED_AFTERPARENT:
+        /* Docked in a tab frame that moved to a different-DPI monitor */
+        if (wgs->dock_frame)
+            dock_refresh_dpi(wgs);
+        break;
       case WM_VSCROLL:
         switch (LOWORD(wParam)) {
           case SB_BOTTOM:
@@ -3230,6 +3316,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_SYSKEYDOWN:
       case WM_KEYUP:
       case WM_SYSKEYUP:
+        /*
+         * PuTTYX: Ctrl+Tab / Ctrl+Shift+Tab switch tabs when docked.
+         */
+        if (wgs->dock_frame && wParam == VK_TAB &&
+            (message == WM_KEYDOWN || message == WM_KEYUP) &&
+            (GetKeyState(VK_CONTROL) & 0x8000) &&
+            !(GetKeyState(VK_MENU) & 0x8000)) {
+            if (message == WM_KEYDOWN)
+                pxt_post(wgs->dock_frame,
+                         (GetKeyState(VK_SHIFT) & 0x8000) ?
+                         PXT_PREV_TAB : PXT_NEXT_TAB, 0, (LPARAM)hwnd);
+            return 0;
+        }
+
         /*
          * Add the scan code and keypress timing to the random
          * number noise.
@@ -3391,6 +3491,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         process_clipdata(wgs, (HGLOBAL)lParam, wParam);
         return 0;
       default:
+        if (message == pxt_message() && wgs)
+            return pxt_handle_message(wgs, hwnd, wParam, lParam);
         if (message == wm_mousewheel || message == WM_MOUSEWHEEL
                                                 || message == WM_MOUSEHWHEEL) {
             bool shift_pressed = false, control_pressed = false;
@@ -4821,6 +4923,21 @@ static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
     return -1;
 }
 
+/*
+ * While docked, tell the tab frame about title changes -- but at most
+ * ten times a second: a program spewing title escapes must not flood
+ * the frame (which fetches each title with a cross-process call).
+ */
+static void dock_title_notify(void *vctx, unsigned long now)
+{
+    WinGuiSeat *wgs = (WinGuiSeat *)vctx;
+    wgs->title_notify_pending = false;
+    if (wgs->dock_frame && !wgs->title_notify_pending) {
+        wgs->title_notify_pending = true;
+        schedule_timer(TICKSPERSEC / 10, dock_title_notify, wgs);
+    }
+}
+
 static void wintw_set_title(TermWin *tw, const char *title, int codepage)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
@@ -4834,6 +4951,9 @@ static void wintw_set_title(TermWin *tw, const char *title, int codepage)
     if (conf_get_bool(wgs->conf, CONF_win_name_always) ||
         !IsIconic(wgs->term_hwnd))
         sw_SetWindowText(wgs->term_hwnd, wgs->window_name);
+    if (wgs->dock_frame)
+        pxt_post(wgs->dock_frame, PXT_TITLE_CHANGED, 0,
+                 (LPARAM)wgs->term_hwnd);
 }
 
 static void wintw_set_icon_title(TermWin *tw, const char *title, int codepage)
@@ -5556,6 +5676,24 @@ static void flash_window_timer(void *vctx, unsigned long now)
 static void flash_window(WinGuiSeat *wgs, int mode)
 {
     int beep_ind = conf_get_int(wgs->conf, CONF_beep_ind);
+
+    if (wgs->dock_frame) {
+        /*
+         * Docked: a child window can't flash. Instead we tell the tab
+         * frame (once until the user next looks at us), which marks
+         * our tab and, if bell indication is enabled, flashes itself.
+         */
+        if (mode == 0) {
+            wgs->flashing = false;
+        } else if (mode == 2 && !wgs->flashing) {
+            wgs->flashing = true;
+            pxt_post(wgs->dock_frame, PXT_BELL,
+                     beep_ind != B_IND_DISABLED ? PXT_FLAG_FLASH : 0,
+                     (LPARAM)wgs->term_hwnd);
+        }
+        return;
+    }
+
     if ((mode == 0) || (beep_ind == B_IND_DISABLED)) {
         /* stop */
         if (wgs->flashing) {
@@ -5671,6 +5809,8 @@ static void wintw_bell(TermWin *tw, int mode)
 static void wintw_set_minimised(TermWin *tw, bool minimised)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
+    if (wgs->dock_frame)
+        return;                        /* the tab frame owns that */
     if (IsIconic(wgs->term_hwnd)) {
         if (!minimised)
             ShowWindow(wgs->term_hwnd, SW_RESTORE);
@@ -5689,7 +5829,7 @@ static void wintw_move(TermWin *tw, int x, int y)
     int resize_action = conf_get_int(wgs->conf, CONF_resize_action);
     if (resize_action == RESIZE_DISABLED ||
         resize_action == RESIZE_FONT ||
-        IsZoomed(wgs->term_hwnd))
+        IsZoomed(wgs->term_hwnd) || wgs->dock_frame)
         return;
 
     SetWindowPos(wgs->term_hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -5702,7 +5842,7 @@ static void wintw_move(TermWin *tw, int x, int y)
 static void wintw_set_zorder(TermWin *tw, bool top)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
-    if (conf_get_bool(wgs->conf, CONF_alwaysontop))
+    if (conf_get_bool(wgs->conf, CONF_alwaysontop) || wgs->dock_frame)
         return;                        /* ignore */
     SetWindowPos(wgs->term_hwnd, top ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE);
@@ -5724,6 +5864,8 @@ static void wintw_refresh(TermWin *tw)
 static void wintw_set_maximised(TermWin *tw, bool maximised)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
+    if (wgs->dock_frame)
+        return;                        /* the tab frame owns that */
     if (IsZoomed(wgs->term_hwnd)) {
         if (!maximised)
             ShowWindow(wgs->term_hwnd, SW_RESTORE);
@@ -5738,6 +5880,8 @@ static void wintw_set_maximised(TermWin *tw, bool maximised)
  */
 static bool is_full_screen(WinGuiSeat *wgs)
 {
+    if (wgs->dock_frame)
+        return false;
     if (!IsZoomed(wgs->term_hwnd))
         return false;
     if (GetWindowLongPtr(wgs->term_hwnd, GWL_STYLE) & WS_CAPTION)
@@ -5883,6 +6027,12 @@ static void clear_full_screen(WinGuiSeat *wgs)
  */
 static void flip_full_screen(WinGuiSeat *wgs)
 {
+    if (wgs->dock_frame) {
+        /* The whole tab frame goes full screen instead. */
+        pxt_post(wgs->dock_frame, PXT_TOGGLE_FULLSCREEN, 0,
+                 (LPARAM)wgs->term_hwnd);
+        return;
+    }
     if (is_full_screen(wgs)) {
         ShowWindow(wgs->term_hwnd, SW_RESTORE);
     } else if (IsZoomed(wgs->term_hwnd)) {
@@ -5897,6 +6047,16 @@ static size_t win_seat_output(Seat *seat, SeatOutputType type,
                               const void *data, size_t len)
 {
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
+    if (wgs->dock_frame) {
+        /* Tell the frame (once) that a background tab got output. */
+        if (IsWindowVisible(wgs->term_hwnd)) {
+            wgs->activity_sent = false;
+        } else if (!wgs->activity_sent) {
+            wgs->activity_sent = true;
+            pxt_post(wgs->dock_frame, PXT_ACTIVITY, 0,
+                     (LPARAM)wgs->term_hwnd);
+        }
+    }
     return term_data(wgs->term, data, len);
 }
 
@@ -5948,4 +6108,542 @@ static bool win_seat_get_window_pixel_size(Seat *seat, int *x, int *y)
     *x = r.right - r.left;
     *y = r.bottom - r.top;
     return true;
+}
+
+/* ======================================================================
+ * PuTTYX tab groups: the terminal-window side.
+ *
+ * See tabs.h for the overall design. In short: a tab frame is a
+ * top-level window in a separate process; this terminal window docks
+ * into it by becoming its child (we change our own styles and call
+ * SetParent on ourselves), and undocks by becoming top-level again.
+ * While docked, the frame owns our size, position and visibility, so
+ * we behave as if maximised: never resize the window ourselves, just
+ * fit rows/columns (or the font) to whatever size we're given.
+ */
+
+/* Append PuTTY's session menu items to a system or context menu. */
+static void build_session_menu(WinGuiSeat *wgs, HMENU m)
+{
+    char *str;
+
+    AppendMenu(m, MF_ENABLED, IDM_COPY, "&Copy");
+    AppendMenu(m, MF_ENABLED, IDM_PASTE, "&Paste");
+    AppendMenu(m, MF_SEPARATOR, 0, 0);
+    AppendMenu(m, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
+    AppendMenu(m, MF_SEPARATOR, 0, 0);
+    AppendMenu(m, MF_ENABLED, IDM_NEWSESS, "Ne&w Session...");
+    AppendMenu(m, MF_ENABLED, IDM_DUPSESS, "&Duplicate Session");
+    AppendMenu(m, MF_POPUP | MF_ENABLED, (UINT_PTR)wgs->savedsess_menu,
+               "Sa&ved Sessions");
+    AppendMenu(m, MF_ENABLED, IDM_RECONF, "Chan&ge Settings...");
+    AppendMenu(m, MF_SEPARATOR, 0, 0);
+    /* (Detach Tab / Close Tab / Close Other Tabs get inserted here
+     * while docked: see dock_update_menus.) */
+    str = dupprintf("Close All Other %s Wi&ndows", appname);
+    AppendMenu(m, MF_ENABLED, IDM_CLOSEOTHERS, str);
+    sfree(str);
+    AppendMenu(m, MF_SEPARATOR, 0, 0);
+    AppendMenu(m, MF_ENABLED, IDM_COPYALL, "C&opy All to Clipboard");
+    AppendMenu(m, MF_ENABLED, IDM_CLRSB, "C&lear Scrollback");
+    AppendMenu(m, MF_ENABLED, IDM_RESET, "Rese&t Terminal");
+    AppendMenu(m, MF_SEPARATOR, 0, 0);
+    AppendMenu(m, (conf_get_int(wgs->conf, CONF_resize_action)
+                   == RESIZE_DISABLED) ? MF_GRAYED : MF_ENABLED,
+               IDM_FULLSCREEN, "&Full Screen");
+    AppendMenu(m, MF_SEPARATOR, 0, 0);
+    if (has_help())
+        AppendMenu(m, MF_ENABLED, IDM_HELP, "&Help");
+    str = dupprintf("&About %s", appname);
+    AppendMenu(m, MF_ENABLED, IDM_ABOUT, str);
+    sfree(str);
+}
+
+/* Is this session the one the user is currently looking at? */
+static bool wgs_is_foreground(WinGuiSeat *wgs)
+{
+    HWND fg = GetForegroundWindow();
+    if (!wgs->dock_frame)
+        return fg == wgs->term_hwnd;
+    /* The frame shows exactly one tab: the active one. */
+    return fg == wgs->dock_frame && IsWindowVisible(wgs->term_hwnd);
+}
+
+/* DPI of the monitor we're on, the same way init_dpi_info does it. */
+static int terminal_monitor_dpi(WinGuiSeat *wgs)
+{
+    if (p_GetDpiForMonitor && p_MonitorFromWindow) {
+        UINT dpiX, dpiY;
+        HMONITOR mon = p_MonitorFromWindow(wgs->term_hwnd,
+                                           MONITOR_DEFAULTTONEAREST);
+        if (p_GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI,
+                               &dpiX, &dpiY) == S_OK)
+            return (int)dpiY;
+    }
+    return 0;
+}
+
+static void dock_refresh_dpi(WinGuiSeat *wgs)
+{
+    int dpi = terminal_monitor_dpi(wgs);
+    if (dpi && dpi != wgs->dpi_info.cur_dpi.y) {
+        wgs->dpi_info.cur_dpi.x = wgs->dpi_info.cur_dpi.y = dpi;
+        reset_window(wgs, 2);
+    }
+}
+
+/*
+ * Compute our window styles for the docked (child) or undocked
+ * (ordinary top-level PuTTY window) state, starting from the current
+ * ones so that unrelated bits (WS_VSCROLL, WS_EX_CLIENTEDGE, ...)
+ * are preserved.
+ */
+static void terminal_window_styles(WinGuiSeat *wgs, bool docked,
+                                   LONG_PTR *style, LONG_PTR *exstyle)
+{
+    LONG_PTR s = *style, ex = *exstyle;
+
+    s &= ~(LONG_PTR)(WS_POPUP | WS_CHILD | WS_CAPTION | WS_THICKFRAME |
+                     WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_MAXIMIZE |
+                     WS_MINIMIZE | WS_SYSMENU | WS_VISIBLE);
+    ex &= ~(LONG_PTR)(WS_EX_TOPMOST | WS_EX_APPWINDOW | WS_EX_WINDOWEDGE |
+                      WS_EX_DLGMODALFRAME | WS_EX_LAYERED |
+                      WS_EX_TOOLWINDOW);
+
+    if (docked) {
+        /*
+         * WS_SYSMENU is kept even though there's no caption to show
+         * it in, so that Windows has no excuse to discard the system
+         * menu we've customised while we're a child window.
+         */
+        s |= WS_CHILD | WS_CLIPSIBLINGS | WS_SYSMENU;
+    } else {
+        const struct BackendVtable *vt =
+            backend_vt_from_proto(be_default_protocol);
+        bool resize_forbidden = vt && (vt->flags & BACKEND_RESIZE_FORBIDDEN);
+        s |= WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPSIBLINGS;
+        if (conf_get_int(wgs->conf, CONF_resize_action) != RESIZE_DISABLED &&
+            !resize_forbidden)
+            s |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+        ex |= WS_EX_WINDOWEDGE;
+    }
+
+    *style = s;
+    *exstyle = ex;
+}
+
+/* Insert or remove the docked-only items in both session menus. */
+static void dock_update_menus(WinGuiSeat *wgs)
+{
+    int j;
+
+    /*
+     * Paranoia: if becoming a child window and back has cost us our
+     * customised system menu, rebuild it.
+     */
+    if (!wgs->dock_frame) {
+        HMENU sys = GetSystemMenu(wgs->term_hwnd, false);
+        if (sys && sys != wgs->popup_menus[SYSMENU].menu) {
+            wgs->popup_menus[SYSMENU].menu = sys;
+            build_session_menu(wgs, sys);
+            win_seat_update_specials_menu(&wgs->seat);
+            if (wgs->session_closed)
+                InsertMenu(sys, IDM_DUPSESS, MF_BYCOMMAND | MF_ENABLED,
+                           IDM_RESTART, "&Restart Session");
+        }
+    }
+
+    for (j = 0; j < lenof(wgs->popup_menus); j++) {
+        HMENU m = wgs->popup_menus[j].menu;
+        DeleteMenu(m, IDM_DETACHTAB, MF_BYCOMMAND);
+        DeleteMenu(m, IDM_CLOSETAB, MF_BYCOMMAND);
+        DeleteMenu(m, IDM_CLOSEOTHERTABS, MF_BYCOMMAND);
+        if (wgs->dock_frame) {
+            InsertMenu(m, IDM_CLOSEOTHERS, MF_BYCOMMAND | MF_ENABLED,
+                       IDM_DETACHTAB, "Detac&h Tab");
+            InsertMenu(m, IDM_CLOSEOTHERS, MF_BYCOMMAND | MF_ENABLED,
+                       IDM_CLOSETAB, "Close Ta&b");
+            InsertMenu(m, IDM_CLOSEOTHERS, MF_BYCOMMAND | MF_ENABLED,
+                       IDM_CLOSEOTHERTABS, "Close Other Tab&s");
+        }
+    }
+}
+
+/*
+ * Watchdog while docked. If the tab frame's process dies (crash, or
+ * killed from Task Manager), Windows destroys our window along with
+ * it but doesn't tell us, which would leave this process running
+ * invisibly with its connection still open. So, while docked, check
+ * once a second. This uses a thread timer (no window) on purpose: our
+ * window's timers die with the window.
+ */
+static UINT_PTR dock_watchdog_timer;
+
+static void CALLBACK dock_watchdog(HWND hwnd, UINT msg, UINT_PTR id,
+                                   DWORD now)
+{
+    struct WinGuiSeatListNode *node;
+    bool any_docked = false;
+
+    for (node = wgslisthead.next; node != &wgslisthead; node = node->next) {
+        WinGuiSeat *wgs = container_of(node, WinGuiSeat, wgslistnode);
+        if (!wgs->dock_frame)
+            continue;
+        if (!IsWindow(wgs->term_hwnd)) {
+            /* Our window is gone; there's nothing left to show the
+             * session in, so end it rather than linger. */
+            wgs->dock_frame = NULL;
+            cleanup_exit(1);
+        }
+        if (!IsWindow(wgs->dock_frame)) {
+            /* The frame went away but we survived: carry on as an
+             * ordinary window where we are. */
+            RECT r;
+            GetWindowRect(wgs->term_hwnd, &r);
+            undock_from_frame(wgs, r.left, r.top, PXT_UNDOCK_ACTIVATE);
+        }
+        if (wgs->dock_frame)
+            any_docked = true;
+    }
+
+    if (!any_docked && dock_watchdog_timer) {
+        KillTimer(NULL, dock_watchdog_timer);
+        dock_watchdog_timer = 0;
+    }
+}
+
+/*
+ * Become a tab in 'frame' (which may be a different frame from the
+ * one we're already in). Returns false if we declined.
+ */
+static bool dock_into_frame(WinGuiSeat *wgs, HWND frame)
+{
+    HWND hwnd = wgs->term_hwnd;
+    HWND old = wgs->dock_frame;
+    LONG_PTR style, exstyle, oldstyle, oldexstyle;
+
+    if (!frame || frame == old || !pxt_is_frame(frame))
+        return false;
+    /* Not while one of our modal dialogs is up, or mid-reconfigure. */
+    if (!IsWindowEnabled(hwnd) || wgs->reconfiguring)
+        return false;
+    /* Nor while the user is moving or resizing us: the system's move
+     * loop would carry on positioning us after we became a child. */
+    if (!old && (wgs->drag.active || wgs->resizing))
+        return false;
+
+    if (wgs->drag.active)
+        pxtdrag_end(&wgs->drag, NULL);
+
+    oldstyle = style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    oldexstyle = exstyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+
+    if (!old) {
+        flash_window(wgs, 0);
+        /* Leave maximised / full-screen / minimised state first. */
+        if (IsIconic(hwnd) || IsZoomed(hwnd))
+            ShowWindow(hwnd, SW_RESTORE);
+        /* (WS_EX_TOPMOST can only be cleared this way, not by
+         * SetWindowLongPtr; it may also have been set by a tool.) */
+        if (GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        oldstyle = style = GetWindowLongPtr(hwnd, GWL_STYLE);
+        oldexstyle = exstyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    }
+
+    /* Hiding first also removes our taskbar button cleanly. */
+    ShowWindow(hwnd, SW_HIDE);
+
+    /*
+     * Count as docked from here on: changing the styles below can send
+     * us a synchronous WM_SIZE, and the undocked WM_SIZE handling
+     * (clear_full_screen) would put the caption and border back.
+     */
+    wgs->dock_frame = frame;
+
+    if (!old) {
+        terminal_window_styles(wgs, true, &style, &exstyle);
+        /* WS_CHILD must be set before SetParent from the desktop. */
+        SetWindowLongPtr(hwnd, GWL_STYLE, style);
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, exstyle);
+    }
+
+    /*
+     * Judge success by the result, not SetParent's return value: that
+     * is the *previous* parent, which is legitimately NULL for a
+     * window we earlier undocked with SetParent(hwnd, NULL).
+     */
+    SetParent(hwnd, frame);
+    if (GetAncestor(hwnd, GA_PARENT) != frame) {
+        /* E.g. the frame runs at a different integrity level. */
+        wgs->dock_frame = old;
+        if (!old) {
+            SetWindowLongPtr(hwnd, GWL_STYLE, oldstyle & ~WS_VISIBLE);
+            SetWindowLongPtr(hwnd, GWL_EXSTYLE, oldexstyle);
+            SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        return false;
+    }
+
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    wgs->was_zoomed = false;
+    wgs->resizing = false;
+    wgs->activity_sent = false;
+    wgs->flashing = false;
+    if (!old)
+        dock_update_menus(wgs);
+    else
+        pxt_post(old, PXT_DETACHED, 0, (LPARAM)hwnd);
+
+    dock_refresh_dpi(wgs);
+
+    if (!dock_watchdog_timer)
+        dock_watchdog_timer = SetTimer(NULL, 0, 1000, dock_watchdog);
+
+    /* The frame lays us out, shows us and gives us the focus. */
+    pxt_allow_foreground(frame);
+    pxt_post(frame, PXT_ATTACHED, 0, (LPARAM)hwnd);
+    return true;
+}
+
+/*
+ * Stop being a tab and become an ordinary PuTTY window again.
+ * Without PXT_UNDOCK_DRAG, (x,y) is where our top-left corner goes;
+ * with it, (x,y) is the cursor position and we continue the user's
+ * tab drag as an interactive move of our own window.
+ */
+static void undock_from_frame(WinGuiSeat *wgs, int x, int y,
+                              unsigned flags)
+{
+    HWND hwnd = wgs->term_hwnd;
+    HWND frame = wgs->dock_frame;
+    LONG_PTR style, exstyle;
+    int dpi;
+
+    if (!frame)
+        return;
+
+    ShowWindow(hwnd, SW_HIDE);
+    style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    exstyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    wgs->dock_frame = NULL;
+    SetParent(hwnd, NULL);
+    terminal_window_styles(wgs, false, &style, &exstyle);
+    SetWindowLongPtr(hwnd, GWL_STYLE, style);
+    SetWindowLongPtr(hwnd, GWL_EXSTYLE, exstyle);
+    /*
+     * When asked to come to the front, go on top; otherwise (e.g. the
+     * last tab of a group that dissolved after another tab was dragged
+     * out and dropped) slot in where the frame was, so we don't cover
+     * the window the user is working with.
+     */
+    SetWindowPos(hwnd,
+                 conf_get_bool(wgs->conf, CONF_alwaysontop) ? HWND_TOPMOST :
+                 (flags & (PXT_UNDOCK_ACTIVATE | PXT_UNDOCK_DRAG)) ||
+                 !IsWindow(frame) ? HWND_TOP : frame,
+                 x, y, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    wgs->resizing = false;
+    wgs->flashing = false;
+    dock_update_menus(wgs);
+    pxt_post(frame, PXT_DETACHED, 0, (LPARAM)hwnd);
+
+    /* We may be on a monitor with a different DPI from the frame's. */
+    dpi = terminal_monitor_dpi(wgs);
+    if (dpi)
+        wgs->dpi_info.cur_dpi.x = wgs->dpi_info.cur_dpi.y = dpi;
+
+    /* Size the window to fit the terminal again, as at startup. */
+    reset_window(wgs, 2);
+
+    if (flags & PXT_UNDOCK_DRAG) {
+        /* Put the middle of our caption bar under the cursor. */
+        RECT wr;
+        POINT origin = { 0, 0 };
+        int caption, dx;
+        GetWindowRect(hwnd, &wr);
+        ClientToScreen(hwnd, &origin);
+        caption = origin.y - wr.top;
+        dx = MulDiv(160, wgs->dpi_info.cur_dpi.x ?
+                    wgs->dpi_info.cur_dpi.x : 96, 96);
+        if (dx > (wr.right - wr.left) / 2)
+            dx = (wr.right - wr.left) / 2;
+        SetWindowPos(hwnd, NULL, x - dx, y - caption / 2, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    if (flags & PXT_UNDOCK_MAXIMIZE)
+        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+    else
+        ShowWindow(hwnd, (flags & (PXT_UNDOCK_ACTIVATE | PXT_UNDOCK_DRAG)) ?
+                   SW_SHOW : SW_SHOWNA);
+    if (flags & (PXT_UNDOCK_ACTIVATE | PXT_UNDOCK_DRAG)) {
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+    }
+    InvalidateRect(hwnd, NULL, true);
+
+    if (flags & PXT_UNDOCK_DRAG) {
+        int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+        if (GetAsyncKeyState(button) & 0x8000) {
+            /*
+             * The mouse button is still down from dragging the tab:
+             * carry on as a native window move (SC_MOVE|HTCAPTION),
+             * which also lets the user drop us onto another window.
+             */
+            SendMessage(hwnd, WM_SYSCOMMAND, SC_MOVE | HTCAPTION,
+                        MAKELPARAM(x, y));
+        }
+    }
+}
+
+/* Called on WM_EXITSIZEMOVE: did the user drop us onto a window? */
+static void dock_finish_drag(WinGuiSeat *wgs)
+{
+    bool target_is_frame = false;
+    HWND target;
+
+    if (!wgs->drag.active)
+        return;
+    target = pxtdrag_end(&wgs->drag, &target_is_frame);
+    if (!target || wgs->dock_frame || !IsWindowEnabled(wgs->term_hwnd))
+        return;
+
+    if (!IsWindowEnabled(target))
+        return;                         /* it's busy with a modal dialog */
+    if (target_is_frame) {
+        /* Join that tab group; it will send us PXT_DOCK. */
+        pxt_allow_foreground(target);
+        pxt_post(target, PXT_DROP, 0, (LPARAM)wgs->term_hwnd);
+    } else {
+        /* Two plain windows: start a tab frame to hold both of us,
+         * where the target window is now. */
+        pxt_spawn_tabhost(target, wgs->term_hwnd);
+    }
+}
+
+/* We're going away (window destroyed or process exiting). */
+static void dock_notify_gone(WinGuiSeat *wgs)
+{
+    if (wgs->drag.active)
+        pxtdrag_end(&wgs->drag, NULL);
+    if (wgs->dock_frame) {
+        HWND frame = wgs->dock_frame;
+        wgs->dock_frame = NULL;
+        if (wgs->term_hwnd && IsWindow(wgs->term_hwnd))
+            ShowWindow(wgs->term_hwnd, SW_HIDE);
+        pxt_post(frame, PXT_DETACHED, 0, (LPARAM)wgs->term_hwnd);
+    }
+}
+
+/* Pop up PuTTY's session menu (the context-menu flavour) somewhere. */
+static void show_session_menu_at(WinGuiSeat *wgs, int x, int y)
+{
+    HWND hwnd = wgs->term_hwnd;
+
+    show_mouseptr(wgs, true);
+    term_cancel_selection_drag(wgs->term);
+    /* Menus only dismiss properly if their owner's root is foreground. */
+    SetForegroundWindow(GetAncestor(hwnd, GA_ROOT));
+    TrackPopupMenu(wgs->popup_menus[CTXMENU].menu,
+                   TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+                   x, y, 0, hwnd, NULL);
+    PostMessage(hwnd, WM_NULL, 0, 0);
+}
+
+/* Handle the PuTTYX tab protocol message (see tabs.h). */
+static LRESULT pxt_handle_message(WinGuiSeat *wgs, HWND hwnd,
+                                  WPARAM wParam, LPARAM lParam)
+{
+    switch (PXT_CMD_OF(wParam)) {
+      case PXT_PING:
+        /* "Busy" terminals aren't offered as drop targets. */
+        if (!IsWindowEnabled(hwnd) || wgs->reconfiguring ||
+            wgs->drag.active)
+            return PXT_MAGIC_TERM_BUSY;
+        return PXT_MAGIC_TERMINAL;
+
+      case PXT_DOCK: {
+        HWND frame = (HWND)lParam;
+        if (!dock_into_frame(wgs, frame) && frame != wgs->dock_frame)
+            /* Let the frame know straight away rather than having it
+             * wait for us. */
+            pxt_post(frame, PXT_DETACHED, 0, (LPARAM)hwnd);
+        return 0;
+      }
+
+      case PXT_UNDOCK:
+        undock_from_frame(wgs, PXT_POINT_X(lParam), PXT_POINT_Y(lParam),
+                          PXT_FLAGS_OF(wParam));
+        return 0;
+
+      case PXT_CLOSE_NOCONFIRM:
+        /*
+         * As if the user had closed us and said yes to "are you sure".
+         * Exit directly rather than via DestroyWindow: we may be inside
+         * a nested dialog loop (host key prompt, Change Settings), and
+         * unwinding that with WM_QUIT hands PuTTY's dialog code an
+         * undefined result. cleanup_exit is what the main loop would
+         * run anyway once it saw WM_QUIT.
+         */
+        cleanup_exit(0);
+        return 0;
+
+      case PXT_SHOW_MENU:
+        show_session_menu_at(wgs, PXT_POINT_X(lParam), PXT_POINT_Y(lParam));
+        return 0;
+
+      case PXT_SIZEMOVE:
+        /* The frame is being interactively resized: like our own
+         * WM_ENTERSIZEMOVE/WM_EXITSIZEMOVE, defer the backend resize
+         * until the drag ends. */
+        if (!wgs->dock_frame)
+            return 0;
+        if (lParam) {
+            wgs->resizing = true;
+            wgs->need_backend_resize = false;
+        } else if (wgs->resizing) {
+            wgs->resizing = false;
+            if (wgs->need_backend_resize) {
+                term_size(wgs->term, conf_get_int(wgs->conf, CONF_height),
+                          conf_get_int(wgs->conf, CONF_width),
+                          conf_get_int(wgs->conf, CONF_savelines));
+                InvalidateRect(hwnd, NULL, true);
+            }
+            recompute_window_offset(wgs);
+        }
+        return 0;
+
+      case PXT_DPI_CHANGED:
+        if (wgs->dock_frame)
+            dock_refresh_dpi(wgs);
+        return 0;
+
+      case PXT_TAB_VISIBLE:
+        if (lParam) {
+            wgs->activity_sent = false;
+            flash_window(wgs, 0);
+        }
+        return 0;
+
+      case PXT_RUN_COMMAND: {
+        WPARAM cmd = 0;
+        switch (lParam) {
+          case PXT_RC_CLOSE_OTHER_WINDOWS: cmd = IDM_CLOSEOTHERS; break;
+          case PXT_RC_DUPLICATE_SESSION:   cmd = IDM_DUPSESS;     break;
+          case PXT_RC_NEW_SESSION:         cmd = IDM_NEWSESS;     break;
+          case PXT_RC_CHANGE_SETTINGS:     cmd = IDM_RECONF;      break;
+        }
+        if (cmd)
+            PostMessage(hwnd, WM_SYSCOMMAND, cmd, 0);
+        return 0;
+      }
+    }
+    return 0;
 }
