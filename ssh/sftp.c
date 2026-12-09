@@ -151,6 +151,12 @@ static struct sftp_request *sftp_alloc_request(void)
 void sftp_cleanup_request(void)
 {
     if (sftp_requests != NULL) {
+        /* Anything still in the tree was never answered, so nobody
+         * else will free it. (PuTTYX's file browser calls this when
+         * its SFTP channel closes and may reopen another later.) */
+        struct sftp_request *req;
+        while ((req = delpos234(sftp_requests, 0)) != NULL)
+            sfree(req);
         freetree234(sftp_requests);
         sftp_requests = NULL;
     }

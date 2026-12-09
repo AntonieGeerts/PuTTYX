@@ -103,6 +103,9 @@ add_executable(putty
   window.c
   tabs.c
   tabhost.c
+  sftpbrowser.c
+  ${CMAKE_SOURCE_DIR}/ssh/sftp.c
+  $<TARGET_OBJECTS:sftpcommon>
   putty.c
   help.c
   ${CMAKE_SOURCE_DIR}/stubs/no-console.c
@@ -120,6 +123,7 @@ add_executable(puttytel
   window.c
   tabs.c
   tabhost.c
+  no-sftpbrowser.c
   putty.c
   help.c
   ${CMAKE_SOURCE_DIR}/stubs/no-gss.c
@@ -161,6 +165,7 @@ if(HAVE_CONPTY)
     window.c
     tabs.c
     tabhost.c
+    no-sftpbrowser.c
     pterm.c
     help.c
     conpty.c

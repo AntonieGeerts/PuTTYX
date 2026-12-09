@@ -1,13 +1,17 @@
-# PuTTYX: PuTTY with drag-and-drop tabs
+# PuTTYX: PuTTY with drag-and-drop tabs and file transfer
 
 PuTTYX is an unofficial fork of [PuTTY](https://www.chiark.greenend.org.uk/~sgtatham/putty/)
-0.85 for Windows. It adds two things that people running more than a couple
+0.85 for Windows. It adds three things that people running more than a couple
 of sessions keep wishing PuTTY had:
 
 1. **Drag-and-drop tab groups.** Drag one PuTTY window onto another and they
    become tabs in a single window. Drag a tab back out to split it off again.
 2. **Close All Other PuTTY Windows.** One menu item closes every other session,
    whether it's a separate window or a tab, and keeps the one you're in.
+3. **Upload and download files.** *Upload File...* and *Download File...* in
+   the right-click menus open a small Explorer-style window onto the server
+   you're logged in to. It uses the connection you already have, so there's
+   no second login.
 
 Everything else is plain PuTTY. It uses the same SSH code, the same
 configuration dialog, and the same saved sessions (the same registry key, so
@@ -55,6 +59,8 @@ If you work with a lot of servers, PuTTY gets messy fast:
 | Close every other session | Open the window or context menu and choose **Close All Other PuTTY Windows**. |
 | Close the other tabs in a group | Right-click a tab and choose **Close Other Tabs**. |
 | Go full screen | Press Alt+Enter (if enabled) or choose *Full Screen*. The whole group goes full screen. |
+| Download a file from the server | Right-click the title bar or tab (or Ctrl+right-click in the terminal) and choose **Download File...**. Select files and click **Download**. |
+| Upload a file to the server | Choose **Upload File...**, open the target folder, then click **Upload Files...** or drag files from Explorer onto the window. |
 
 A group that's down to one tab turns back into an ordinary PuTTY window.
 
@@ -68,6 +74,29 @@ The command is in every PuTTY window's system menu and context menu.
 - **Confirmation:** if *"Warn before closing window"* is on (the default), it asks once for all of them, not once per session.
 - **Busy sessions:** sessions that are showing a dialog (for example a host-key prompt) are closed cleanly as well.
 - **Stock PuTTY windows:** an unmodified PuTTY gets an ordinary close request, so it still asks its own question.
+
+### Upload File / Download File
+
+Both commands are in every SSH session's system menu (right-click the title
+bar), context menu (Ctrl+right-click in the terminal) and tab menu. They're
+greyed out until the session has logged in.
+
+- **The window:** a list of the server's files and folders with size, date and
+  permissions. Double-click a folder to open it, use **Up** or Backspace to go
+  back, or type a path into the path box. **Refresh** (F5) reloads.
+- **Download:** select one or more files and click **Download** (or
+  double-click a file). One file asks where to save it; several ask for a
+  folder. Files arrive as `name.part` and are renamed when complete, so a
+  cancelled download leaves nothing behind.
+- **Upload:** open the folder you want on the server, then click **Upload
+  Files...** or drag files from Explorer onto the window.
+- **Existing files:** you're asked whether to replace or skip them. Errors such
+  as "permission denied" are listed together at the end.
+- **Progress:** a progress bar with the transfer speed, and a **Cancel** button.
+- **No second login:** the transfer runs over the SSH connection the terminal
+  already has, using PuTTY's own SFTP code, so however you logged in (keys,
+  Pageant, MFA, a proxy) covers the transfer too. The server must allow SFTP,
+  which almost all do.
 
 ## Install
 
@@ -125,6 +154,10 @@ You only need this if you want to hack on PuTTYX.
   - `windows/tabs.c`: drop-target detection, the drop highlight, and Close All Others.
   - `windows/tabhost.c`: the tab frame.
   - `windows/window.c`: the terminal side. The additions are a block at the end plus small hooks.
+  - `windows/sftpbrowser.c`: the Upload/Download File window. It opens an
+    extra SSH channel with the `sftp` subsystem on the live connection (small
+    hooks in `ssh/ssh.c` and `ssh/mainchan.c`) and drives PuTTY's SFTP client
+    code (`ssh/sftp.c`) from the GUI event loop.
 
 ### Known limitations
 
@@ -141,6 +174,13 @@ You only need this if you want to hack on PuTTYX.
 - **Hung sessions.** Windows makes a docked window share its frame's input
   queue, so a session whose process hangs can briefly stall input to the rest
   of its group.
+- **File transfer is files only.** You can't upload or download whole folders,
+  or rename and delete files on the server. It needs SSH-2 and a server that
+  allows SFTP.
+- **Dialogs pause the session.** While a file picker or a question from the
+  file-transfer window is open, that session (terminal and transfers) pauses
+  and catches up when you close it. If the server has a very short keep-alive
+  timeout, don't leave one open for minutes.
 
 ## Credits and licence
 

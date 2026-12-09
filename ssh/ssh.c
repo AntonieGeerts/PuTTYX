@@ -138,6 +138,11 @@ struct Ssh {
     char *deferred_abort_message;
 
     bool need_random_unref;
+
+    /* PuTTYX: extra session channels (see ssh_extra_session_open) */
+    bool mainchan_up;
+    toplevel_callback_fn_t mainchan_gone_fn;
+    void *mainchan_gone_ctx;
 };
 
 
@@ -1240,6 +1245,43 @@ static void ssh_provide_ldisc(Backend *be, Ldisc *ldisc)
 void ssh_got_exitcode(Ssh *ssh, int exitcode)
 {
     ssh->exitcode = exitcode;
+}
+
+/* PuTTYX: extra session channels. See ssh.h. */
+void ssh_mainchan_state_changed(Ssh *ssh, bool up)
+{
+    bool was_up = ssh->mainchan_up;
+    ssh->mainchan_up = up;
+    if (was_up && !up && ssh->mainchan_gone_fn)
+        queue_toplevel_callback(ssh->mainchan_gone_fn,
+                                ssh->mainchan_gone_ctx);
+}
+
+bool ssh_extra_session_available(Backend *be)
+{
+    Ssh *ssh;
+
+    if (!be || (be->vt != &ssh_backend && be->vt != &sshconn_backend))
+        return false;
+    ssh = container_of(be, Ssh, backend);
+    return ssh->version == 2 && ssh->base_layer && ssh->cl &&
+        ssh->mainchan_up && !ssh->pending_close;
+}
+
+SshChannel *ssh_extra_session_open(Backend *be, Channel *chan,
+                                   void (*mainchan_gone)(void *ctx),
+                                   void *ctx)
+{
+    Ssh *ssh;
+
+    if (!ssh_extra_session_available(be))
+        return NULL;
+    ssh = container_of(be, Ssh, backend);
+    ssh->mainchan_gone_fn = mainchan_gone;
+    ssh->mainchan_gone_ctx = ctx;
+    ssh_logevent(("Opening an extra session channel for SFTP file "
+                  "transfer"));
+    return ssh_session_open(ssh->cl, chan);
 }
 
 static int ssh_return_exitcode(Backend *be)

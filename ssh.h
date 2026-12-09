@@ -416,6 +416,24 @@ void ssh_check_sendok(Ssh *ssh);
 void ssh_got_fallback_cmd(Ssh *ssh);
 bool ssh_is_bare(Ssh *ssh);
 
+/*
+ * PuTTYX: extra 'session' channels on a live connection, used by the
+ * Windows SFTP file browser to run the "sftp" subsystem alongside the
+ * terminal without logging in again.
+ *
+ * mainchan.c reports when the main session channel becomes ready and
+ * when it goes away. ssh_extra_session_open only succeeds on an SSH-2
+ * connection whose main channel is up; when the main channel later
+ * goes away, 'mainchan_gone' is queued as a toplevel callback so the
+ * caller can close its own channel (otherwise it would keep the
+ * connection open after the shell has exited).
+ */
+void ssh_mainchan_state_changed(Ssh *ssh, bool up);
+bool ssh_extra_session_available(Backend *be);
+SshChannel *ssh_extra_session_open(Backend *be, Channel *chan,
+                                   void (*mainchan_gone)(void *ctx),
+                                   void *ctx);
+
 /* Communications back to ssh.c from the BPP */
 void ssh_conn_processed_data(Ssh *ssh);
 void ssh_sendbuffer_changed(Ssh *ssh);

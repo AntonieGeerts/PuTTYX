@@ -115,6 +115,7 @@ static void mainchan_free(Channel *chan)
 {
     assert(chan->vt == &mainchan_channelvt);
     mainchan *mc = container_of(chan, mainchan, chan);
+    ssh_mainchan_state_changed(mc->ppl->ssh, false); /* PuTTYX */
     conf_free(mc->conf);
     sfree(mc);
 }
@@ -324,6 +325,7 @@ static void mainchan_request_response(Channel *chan, bool success)
 static void mainchan_ready(mainchan *mc)
 {
     mc->ready = true;
+    ssh_mainchan_state_changed(mc->ppl->ssh, true); /* PuTTYX */
 
     ssh_set_wants_user_input(mc->cl, true);
     ssh_got_user_input(mc->cl); /* in case any is already queued */

@@ -20,6 +20,7 @@
 #include "putty-rc.h"
 #include "security-api.h"
 #include "win-gui-seat.h"
+#include "sftpbrowser.h"
 #include "tree234.h"
 
 #ifdef NO_MULTIMON
@@ -57,6 +58,8 @@
 #define IDM_DETACHTAB      0x0910  /* docked only */
 #define IDM_CLOSETAB       0x0920  /* docked only */
 #define IDM_CLOSEOTHERTABS 0x0930  /* docked only */
+#define IDM_SFTP_UPLOAD    0x0940  /* SFTP file browser (sftpbrowser.c) */
+#define IDM_SFTP_DOWNLOAD  0x0950
 
 #define IDM_SPECIAL_MIN 0x0400
 #define IDM_SPECIAL_MAX 0x0800
@@ -376,6 +379,7 @@ static void close_session(void *vctx)
         wgs->ldisc = NULL;
     }
     if (wgs->backend) {
+        sftpbrowser_backend_gone(wgs->backend);
         backend_free(wgs->backend);
         wgs->backend = NULL;
         term_provide_backend(wgs->term, NULL);
@@ -854,7 +858,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
                 goto finished;         /* two-level break */
 
             HWND logbox = event_log_window();
-            if (!(IsWindow(logbox) && IsDialogMessage(logbox, &msg)))
+            if (!(IsWindow(logbox) && IsDialogMessage(logbox, &msg)) &&
+                !sftpbrowser_dialog_message(&msg))
                 sw_DispatchMessage(&msg);
 
             /*
@@ -2251,6 +2256,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         PostQuitMessage(0);
         return 0;
       case WM_INITMENUPOPUP:
+        if (sftpbrowser_supported()) {
+            UINT state = MF_BYCOMMAND |
+                (sftpbrowser_available(wgs->backend) ? MF_ENABLED : MF_GRAYED);
+            EnableMenuItem((HMENU)wParam, IDM_SFTP_UPLOAD, state);
+            EnableMenuItem((HMENU)wParam, IDM_SFTP_DOWNLOAD, state);
+        }
         if ((HMENU)wParam == wgs->savedsess_menu) {
             /* About to pop up Saved Sessions sub-menu.
              * Refresh the session list. */
@@ -2281,6 +2292,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             break;
           case IDM_SHOWLOG:
             showeventlog(hwnd);
+            break;
+          case IDM_SFTP_UPLOAD:
+          case IDM_SFTP_DOWNLOAD:
+            sftpbrowser_open(wgs->backend, wgs->conf, hwnd,
+                             (wParam & ~0xF) == IDM_SFTP_UPLOAD);
             break;
           case IDM_NEWSESS:
           case IDM_DUPSESS:
@@ -6138,6 +6154,12 @@ static void build_session_menu(WinGuiSeat *wgs, HMENU m)
                "Sa&ved Sessions");
     AppendMenu(m, MF_ENABLED, IDM_RECONF, "Chan&ge Settings...");
     AppendMenu(m, MF_SEPARATOR, 0, 0);
+    if (sftpbrowser_supported()) {
+        /* greyed out unless SSH is up: see WM_INITMENUPOPUP */
+        AppendMenu(m, MF_ENABLED, IDM_SFTP_UPLOAD, "&Upload File...");
+        AppendMenu(m, MF_ENABLED, IDM_SFTP_DOWNLOAD, "Download F&ile...");
+        AppendMenu(m, MF_SEPARATOR, 0, 0);
+    }
     /* (Detach Tab / Close Tab / Close Other Tabs get inserted here
      * while docked: see dock_update_menus.) */
     str = dupprintf("Close All Other %s Wi&ndows", appname);
