@@ -8,6 +8,6 @@
  * default stuff used for local development runs of 'make'.
  */
 
-#define TEXTVER "PuTTYX 0.85.1 (PuTTY 0.85 + tab groups)"
+#define TEXTVER "PuTTYX 0.85.2 (PuTTY 0.85 + tab groups, file transfer)"
 #define SSHVER "-Release-0.85-PuTTYX"
-#define BINARY_VERSION 0,85,1,0
+#define BINARY_VERSION 0,85,2,0

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile PuTTYX (PuTTY + tab groups) for 64-bit Windows from Linux/WSL.
+# Cross-compile PuTTYX (PuTTY + tab groups and file transfer) for 64-bit Windows from Linux/WSL.
 #
 # Requirements (Ubuntu/WSL):  sudo apt-get install -y mingw-w64 cmake make perl
 # Output: dist/ in the repo root (override with DIST_DIR; BUILD_DIR for the build tree):

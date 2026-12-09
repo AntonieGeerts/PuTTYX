@@ -100,23 +100,43 @@ greyed out until the session has logged in.
 
 ## Install
 
-### Option 1: download
+### Option 1: installer (easiest)
 
-Download `putty.exe` from the [latest release](../../releases/latest) and run
-it from anywhere. It's a single 64-bit executable with no extra DLLs.
+Download `PuTTYX-<version>-setup.exe` from the
+[latest release](../../releases/latest) and run it. It installs PuTTYX and
+its tools (PuTTYgen, Pageant, PSFTP, Plink, PSCP, PuTTYtel) into
+`C:\Program Files\PuTTYX`, adds a Start Menu folder and a desktop icon, and
+can be removed from *Settings → Apps*. It installs next to an existing PuTTY
+without touching it, and both share your saved sessions. Running a newer
+installer upgrades in place.
 
-### Option 2: replace your installed PuTTY
+The installer isn't code-signed, so Windows may show *"Windows protected your
+PC"*. Click **More info → Run anyway**. Each release lists SHA-256 checksums
+in `SHA256SUMS` if you want to verify the download.
 
-This makes the Start Menu entry, desktop icon, taskbar pin and `putty` on your
-PATH all open PuTTYX. Close PuTTY first, then from PowerShell:
+For unattended installs: `PuTTYX-<version>-setup.exe /S` (optionally
+`/D=C:\path`, which must come last), and `uninstall.exe /S` in the install
+folder to remove it.
+
+### Option 2: just the program
+
+Download `putty.exe` (or the zip with all the tools) from the
+[latest release](../../releases/latest) and run it from anywhere. It's a
+single 64-bit executable with no extra DLLs.
+
+### Option 3: replace your installed PuTTY
+
+This makes your existing PuTTY Start Menu entry, desktop icon, taskbar pin and
+`putty` on your PATH all open PuTTYX. Close PuTTY first, then from PowerShell
+in the unzipped release zip (or in `puttyx\` of the source):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File puttyx\install-windows.ps1 -Source path\to\putty.exe
+powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Source .\putty.exe
 ```
 
 The script asks for admin rights through UAC, because it writes to
 `C:\Program Files\PuTTY`. On the first run it keeps the original as
-`putty-original.exe`. `puttyx\restore-windows.ps1` puts the original back.
+`putty-original.exe`. `restore-windows.ps1` puts the original back.
 Only `putty.exe` is replaced; pscp, plink, pageant and puttygen are left alone.
 Repairing or upgrading PuTTY with the official installer puts a stock
 `putty.exe` back, so re-run the script afterwards.
@@ -129,6 +149,15 @@ You can cross-compile from Linux or WSL with MinGW-w64:
 sudo apt-get install -y mingw-w64 cmake make perl
 puttyx/build-windows.sh          # results in dist/
 ```
+
+To build the installer as well (needs NSIS: `sudo apt-get install -y nsis`):
+
+```bash
+puttyx/build-installer.sh        # dist/PuTTYX-<version>-setup.exe
+```
+
+The installer script is `puttyx/installer/puttyx.nsi`; the version comes
+from `version.h`.
 
 Building on Windows with Visual Studio works the same way as upstream PuTTY
 (`cmake` + `cmake --build`).
